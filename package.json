@@ -1,0 +1,9 @@
+{
+  "name": "omp-pre-apply-review",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Review worktree diffs before applying them in OMP.",
+  "omp": {
+    "extensions": ["./index.ts"]
+  }
+}
