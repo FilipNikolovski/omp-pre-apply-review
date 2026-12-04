@@ -1,6 +1,6 @@
 # OMP Pre-Apply Review
 
-Preview the agent’s proposed file changes in OMP before anything is written. Apply the whole diff, approve individual files, or reject everything.
+Preview the agent’s `edit`, `write`, and `review_patch` changes before they’re applied. Apply the whole diff, approve individual files, or reject everything.
 
 ## Install
 
@@ -16,4 +16,4 @@ For a local checkout, run `omp plugin link .` from the repo root. Restart OMP af
 - `Space`: include or exclude the current file. All files start selected.
 - `a` then `Enter`: apply selected files. `Esc`: reject the proposal.
 
-Agent shell and eval tools are blocked by default because their writes can’t be previewed.
+Shell and eval are available by default, but their writes aren’t previewed. Run `omp --review-strict` to block tools whose writes can’t be previewed.
