@@ -1,8 +1,8 @@
 import { realpath } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
-import { review } from "./diff-view";
+import { review, terminalText } from "./diff-view";
 import { assertUnchanged, fileStamp, previewNativeEdit, previewNativeWrite } from "./native-edit";
 import { fileLinkKeys, linkSections, type ReviewGroup } from "./review-plan";
 
@@ -85,42 +85,40 @@ async function planGitPatch(root: string, patch: string, signal?: AbortSignal) {
 	return { groups, stamps, sections, groupIds, input };
 }
 
-function selectedTargets(groups: readonly ReviewGroup[], selected: ReadonlySet<number>, before: ReadonlyMap<string, string | null>) {
-	const paths: string[] = [];
-	const stamps: (string | null)[] = [];
-	const denied: string[] = [];
-	for (const [i, group] of groups.entries()) {
-		for (const path of group.paths) {
-			if (selected.has(i)) {
-				paths.push(path);
-				stamps.push(before.get(path)!);
-			} else {
-				denied.push(path);
-			}
-		}
-	}
-	return { paths, stamps, denied };
-}
-
-function excludedNotice(root: string, paths: readonly string[]) {
-	const names = paths.map(path => JSON.stringify(relative(root, path))).join(", ");
-	return `Not approved: ${names}. Do not retry excluded changes unless the user explicitly asks.`;
-}
-
 export default function preApplyReview(pi: ExtensionAPI) {
 	let pending = false;
-	const excludedByCall = new Map<string, string>();
 	const formatOnWrite = lookup("lsp.formatOnWrite");
 	const autoRepair = lookup("edit.autoRepair.enabled");
-	pi.on("tool_result", event => {
-		const note = excludedByCall.get(event.toolCallId);
-		if (note === undefined) return;
-		excludedByCall.delete(event.toolCallId);
-		return { content: [...event.content, { type: "text", text: note }] };
-	});
-	pi.on("agent_end", () => {
-		excludedByCall.clear();
-	});
+
+	async function reviewTargets(
+		ctx: ExtensionContext, root: string,
+		{ groups, stamps: before }: { groups: readonly ReviewGroup[]; stamps: ReadonlyMap<string, string | null> },
+		signal?: AbortSignal,
+	) {
+		const decision = await review(ctx, root, groups, signal);
+		if (!decision) return null;
+		const { selected, reasons } = decision;
+		const paths: string[] = [];
+		const stamps: (string | null)[] = [];
+		const rejected: string[] = [];
+		for (const [i, group] of groups.entries()) {
+			for (const path of group.paths) {
+				if (selected.has(i)) {
+					paths.push(path);
+					stamps.push(before.get(path)!);
+				} else {
+					const reason = reasons.get(path)!.trim().replace(/[\r\n\u2028\u2029]+/gu, " ");
+					rejected.push(`- ${terminalText(relative(root, path))} - Change rejected: ${terminalText(reason) || "No reason provided"}`);
+				}
+			}
+		}
+		if (rejected.length) {
+			// Deliver the review before applying anything, without interrupting the approved tool call.
+			await pi.sendUserMessage(rejected.join("\n"), { deliverAs: "aside" });
+		}
+		return { selected, paths, stamps };
+	}
+
 	pi.on("tool_call", async (event, ctx) => {
 		if (Object.hasOwn(nativeWrites, event.toolName)) {
 			if (ctx.mode !== "tui" || !ctx.hasUI) {
@@ -135,17 +133,17 @@ export default function preApplyReview(pi: ExtensionAPI) {
 				}
 				const preview = isWrite ? previewNativeWrite : previewNativeEdit;
 				const proposal = await preview(ctx.cwd, event.input);
-				const selected = await review(ctx, ctx.cwd, proposal.groups);
-				if (!selected) {
+				const approved = await reviewTargets(ctx, ctx.cwd, proposal);
+				if (!approved) {
 					return { block: true, reason: "Edit denied. No files changed. Do not apply this proposal another way." };
 				}
-				const { paths, stamps, denied } = selectedTargets(proposal.groups, selected, proposal.stamps);
+				const { selected, paths, stamps } = approved;
+				if (!selected.size) return { block: true, reason: "No files approved. No files changed. Do not retry the rejected changes." };
 				await assertUnchanged(paths, stamps);
-				if (denied.length) {
+				if (selected.size !== proposal.groups.length) {
 					if (!proposal.restrict) throw new Error("This edit cannot be separated into independent changes. No files changed.");
 					const input = await proposal.restrict(selected, paths);
 					await assertUnchanged(paths, stamps);
-					excludedByCall.set(event.toolCallId, excludedNotice(ctx.cwd, denied));
 					return {
 						input,
 						additionalContext: "The user excluded files from this edit. Do not retry excluded changes without explicit user direction.",
@@ -197,11 +195,12 @@ export default function preApplyReview(pi: ExtensionAPI) {
 				}
 				const proposed = patch.endsWith("\n") ? patch : `${patch}\n`;
 				const plan = await planGitPatch(root, proposed, signal);
-				const selected = await review(ctx, root, plan.groups, signal);
-				if (!selected) throw new Error("Patch denied. No files changed. Do not apply this proposal another way.");
-				const { paths, stamps, denied } = selectedTargets(plan.groups, selected, plan.stamps);
+				const approved = await reviewTargets(ctx, root, plan, signal);
+				if (!approved) throw new Error("Patch denied. No files changed. Do not apply this proposal another way.");
+				const { selected, paths, stamps } = approved;
+				if (!selected.size) return { content: [{ type: "text", text: "No files approved. No files changed. Do not retry the rejected changes." }] };
 				let input = plan.input;
-				if (denied.length) {
+				if (selected.size !== plan.groups.length) {
 					const parts = plan.sections.filter((_, i) => selected.has(plan.groupIds[i]!));
 					input = new Blob(parts);
 					const targets = new Set((await patchTargets(root, input, signal)).flat());
@@ -218,7 +217,7 @@ export default function preApplyReview(pi: ExtensionAPI) {
 				// Once Git starts writing an approved patch, let it finish.
 				await git(root, [...applyArgs, "-"], undefined, input);
 				const summary = `Approved patch applied to the working tree (${paths.length} paths). Nothing staged.`;
-				return { content: [{ type: "text", text: denied.length ? `${summary}\n${excludedNotice(root, denied)}` : summary }] };
+				return { content: [{ type: "text", text: summary }] };
 			} finally {
 				pending = false;
 			}
