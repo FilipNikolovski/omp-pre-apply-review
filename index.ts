@@ -11,20 +11,6 @@ const nativeWrites: Record<string, true> = {
 	edit: true,
 	write: true,
 };
-const strictReviewTools: Record<string, true> = {
-	...nativeWrites,
-	ask: true,
-	ast_grep: true,
-	find: true,
-	glob: true,
-	grep: true,
-	read: true,
-	// OMP handles Auto-QA consent; this tool cannot edit worktree files.
-	report_issue: true,
-	todo: true,
-	review_patch: true,
-	web_search: true,
-};
 const blockedWrites: Record<string, true> = {
 	ast_edit: true,
 	delete: true,
@@ -126,17 +112,6 @@ export default function preApplyReview(pi: ExtensionAPI) {
 	const excludedByCall = new Map<string, string>();
 	const formatOnWrite = lookup("lsp.formatOnWrite");
 	const autoRepair = lookup("edit.autoRepair.enabled");
-	pi.registerFlag("review-strict", {
-		type: "boolean",
-		default: false,
-		description: "Block agent tools whose writes cannot be previewed, such as bash and eval",
-	});
-
-	pi.on("session_start", async () => {
-		if (pi.getFlag("review-strict") === true) {
-			await pi.setActiveTools(pi.getAllTools().map(tool => tool.name).filter(name => Object.hasOwn(strictReviewTools, name)));
-		}
-	});
 	pi.on("tool_result", event => {
 		const note = excludedByCall.get(event.toolCallId);
 		if (note === undefined) return;
@@ -190,12 +165,6 @@ export default function preApplyReview(pi: ExtensionAPI) {
 		);
 		if (Object.hasOwn(blockedWrites, event.toolName) || lspWrite) {
 			return { block: true, reason: "Pre-apply review is enabled. Use review_patch to submit a reviewable diff." };
-		}
-		if (pi.getFlag("review-strict") === true && !Object.hasOwn(strictReviewTools, event.toolName)) {
-			return {
-				block: true,
-				reason: `Pre-apply review cannot show a diff for ${event.toolName}. Use edit, write, or review_patch for file changes.`,
-			};
 		}
 	});
 

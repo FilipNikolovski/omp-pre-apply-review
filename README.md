@@ -15,5 +15,3 @@ For a local checkout, run `omp plugin link .` from the repo root. Restart OMP af
 - `←` / `→`: switch files. `n` / `p`: jump between hunks.
 - `Space`: include or exclude the current file. All files start selected.
 - `a` then `Enter`: apply selected files. `Esc`: reject the proposal.
-
-Shell and eval are available by default, but their writes aren’t previewed. Run `omp --review-strict` to block tools whose writes can’t be previewed.
