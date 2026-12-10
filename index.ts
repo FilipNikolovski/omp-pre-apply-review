@@ -132,18 +132,22 @@ export default function preApplyReview(pi: ExtensionAPI) {
 					throw new Error("Automatic formatting or edit repair can change the approved diff. Disable it or submit the exact final diff with review_patch.");
 				}
 				const preview = isWrite ? previewNativeWrite : previewNativeEdit;
-				const proposal = await preview(ctx.cwd, event.input);
+				const proposal = await preview(ctx.cwd, event.input, ctx.localProtocolOptions);
 				const approved = await reviewTargets(ctx, ctx.cwd, proposal);
 				if (!approved) {
 					return { block: true, reason: "Edit denied. No files changed. Do not apply this proposal another way." };
 				}
 				const { selected, paths, stamps } = approved;
 				if (!selected.size) return { block: true, reason: "No files approved. No files changed. Do not retry the rejected changes." };
-				await assertUnchanged(paths, stamps);
+				let input: Record<string, unknown> | undefined;
 				if (selected.size !== proposal.groups.length) {
 					if (!proposal.restrict) throw new Error("This edit cannot be separated into independent changes. No files changed.");
-					const input = await proposal.restrict(selected, paths);
 					await assertUnchanged(paths, stamps);
+					input = await proposal.restrict(selected, paths);
+				}
+				if (proposal.recheckTargets) await proposal.recheckTargets();
+				await assertUnchanged(paths, stamps);
+				if (input) {
 					return {
 						input,
 						additionalContext: "The user excluded files from this edit. Do not retry excluded changes without explicit user direction.",

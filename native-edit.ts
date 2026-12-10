@@ -1,7 +1,8 @@
 import { lstat, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { relative, resolve } from "node:path";
-import { unwrapHashlineHeaderPath } from "@oh-my-pi/pi-coding-agent";
+import { isAbsolute, relative, resolve } from "node:path";
+import { type ExtensionContext, unwrapHashlineHeaderPath } from "@oh-my-pi/pi-coding-agent";
+import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resolveToCwd } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { editInspect, EditSession, EditStore, type EditWriteRequest, hashlineStripPrefixes, structuredPatchHunks } from "@oh-my-pi/pi-natives";
 import { fileLinkKeys, linkSections, type ReviewGroup } from "./review-plan";
@@ -43,6 +44,54 @@ interface NativeProposal {
 	groups: ReviewGroup[];
 	stamps: Map<string, string | null>;
 	restrict?: (selected: ReadonlySet<number>, approvedPaths: readonly string[]) => Promise<Record<string, unknown>>;
+	recheckTargets?: () => Promise<void>;
+}
+
+type LocalProtocolOptions = ExtensionContext["localProtocolOptions"];
+type LocalTargetResolver = (raw: string) => Promise<string>;
+
+function isLocalTarget(raw: string) {
+	return /^local:\//i.test(raw);
+}
+
+async function locateLocalTarget(raw: string, tool: "edit" | "write", cwd: string, options: LocalProtocolOptions): Promise<string> {
+	if (!isLocalTarget(raw)) throw new Error("Pre-apply review supports only local:// URL targets.");
+	const unresolved = "Cannot resolve this local:// target in the calling session. No files changed.";
+	if (!options) throw new Error(unresolved);
+	const router = InternalUrlRouter.instance();
+	const target = router.peelWriteSelector(raw, tool);
+	const context = { cwd, localProtocolOptions: options };
+	const path = await router.locate(target, context, { create: true });
+	if (!path || !isAbsolute(path)) throw new Error(unresolved);
+	if (path === router.locateSync("local://", context)) {
+		throw new Error("A local:// target must name a file, not the session root. No files changed.");
+	}
+	return path;
+}
+
+function trackLocalTargets(tool: "edit" | "write", cwd: string, options: LocalProtocolOptions) {
+	let paths: Map<string, string> | undefined;
+	const locate = (raw: string) => locateLocalTarget(raw, tool, cwd, options);
+	return {
+		async resolve(raw: string) {
+			const known = paths?.get(raw);
+			if (known !== undefined) return known;
+			const path = await locate(raw);
+			(paths ??= new Map()).set(raw, path);
+			return path;
+		},
+		get recheckTargets() {
+			if (!paths) return;
+			const reviewed = paths;
+			return async () => {
+				for (const [raw, path] of reviewed) {
+					if (await locate(raw).catch(() => undefined) !== path) {
+						throw new Error("A local:// target changed during review. No files changed.");
+					}
+				}
+			};
+		},
+	};
 }
 
 function renderGroup(cwd: string, paths: readonly string[], files: Map<string, FileSnapshot>, notes: readonly string[]): ReviewGroup {
@@ -63,15 +112,22 @@ function renderGroup(cwd: string, paths: readonly string[], files: Map<string, F
 	return { paths, diff: `${sections.join("\n")}\n` };
 }
 
-export async function previewNativeWrite(cwd: string, input: Record<string, unknown>): Promise<NativeProposal> {
+export async function previewNativeWrite(cwd: string, input: Record<string, unknown>, options: LocalProtocolOptions): Promise<NativeProposal> {
 	const { path: rawPath, content } = input;
 	if (typeof rawPath !== "string" || typeof content !== "string" || content.includes("\0") || !content.isWellFormed()) {
-		throw new Error("A reviewable write needs an ordinary file path and literal UTF-8 text.");
+		throw new Error("A reviewable write needs a file path and literal UTF-8 text.");
 	}
 	const name = unwrapHashlineHeaderPath(rawPath);
-	const suffix = process.platform === "win32" && /^[a-z]:[\\/]/i.test(name) ? name.slice(2) : name;
-	if (!suffix || /[:\0]|[\\/]$/.test(suffix)) {
-		throw new Error("Pre-apply write review supports ordinary files, not URLs, selectors, or archive entries.");
+	const local = isLocalTarget(name) ? trackLocalTargets("write", cwd, options) : undefined;
+	let path: string;
+	if (local) {
+		path = await local.resolve(name);
+	} else {
+		const suffix = process.platform === "win32" && /^[a-z]:[\\/]/i.test(name) ? name.slice(2) : name;
+		if (!suffix || /[:\0]|[\\/]$/.test(suffix)) {
+			throw new Error("Pre-apply write review supports ordinary files and local:// targets, not other URLs, selectors, or archive entries.");
+		}
+		path = resolve(resolveToCwd(name, cwd));
 	}
 	// Do not preview read projections that the native writer might strip using
 	// its private snapshot history. A literal diff can represent that text.
@@ -81,7 +137,6 @@ export async function previewNativeWrite(cwd: string, input: Record<string, unkn
 		lines.length !== stripped.length || lines.some((line, i) => line !== stripped[i])) {
 		throw new Error("Write literal content without read-tool headers or line numbers, or use edit or review_patch.");
 	}
-	const path = resolve(resolveToCwd(name, cwd));
 	const file = await snapshotFile(path);
 	const old = file.oldText;
 	let next = content;
@@ -92,7 +147,7 @@ export async function previewNativeWrite(cwd: string, input: Record<string, unkn
 		? ["The shebang also requests executable permission bits."] : [];
 	await assertUnchanged([path], [file.stamp]);
 	const group = renderGroup(cwd, [path], new Map([[path, file]]), notes);
-	return { groups: [group], stamps: new Map([[path, file.stamp]]) };
+	return { groups: [group], stamps: new Map([[path, file.stamp]]), recheckTargets: local?.recheckTargets };
 }
 
 function editArgs(input: Record<string, unknown>) {
@@ -108,27 +163,39 @@ function editArgs(input: Record<string, unknown>) {
 	throw new Error("Cannot review this edit format. Use a standard file edit or submit a text diff with review_patch.");
 }
 
-function inspectPaths(cwd: string, home: string, mode: string, json: string) {
+async function inspectPaths(cwd: string, home: string, mode: string, json: string, resolveLocal: LocalTargetResolver) {
 	const inspected = editInspect(mode, json);
 	const targets = new Set<string>();
-	for (const path of [...inspected.paths, ...inspected.fileOps.flatMap(op => op.to === undefined ? [] : [op.to])]) {
-		if (/^[a-z][a-z\d+.-]*:\//i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
-			throw new Error("Pre-apply review supports ordinary file paths, not URL targets.");
+	async function add(path: string) {
+		if (isLocalTarget(path)) {
+			targets.add(await resolveLocal(path));
+		} else {
+			if (/^[a-z][a-z\d+.-]*:\//i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
+				throw new Error("Pre-apply review supports only local:// URL targets.");
+			}
+			targets.add(resolve(cwd, path.startsWith("~/") ? resolve(home, path.slice(2)) : path));
 		}
-		targets.add(resolve(cwd, path.startsWith("~/") ? resolve(home, path.slice(2)) : path));
 	}
+	for (const path of inspected.paths) await add(path);
+	for (const op of inspected.fileOps) if (op.to !== undefined) await add(op.to);
 	return [...targets];
 }
 
 // Capture the native writer requests, not just a diff of final text: a move or
 // delete/recreate can have effects that two equal text snapshots do not show.
-async function stageWrites(cwd: string, home: string, mode: string, json: string) {
+async function stageWrites(cwd: string, home: string, mode: string, json: string, resolveLocal: LocalTargetResolver) {
 	// The engine stages the complete batch before invoking its host writer. The
 	// substitute writer only records intended bytes, and its store is disposable.
 	const session = new EditSession(new EditStore(), {
 		cwd, mode, homeDir: home, rawInput: false,
 		allowFuzzy: false, fuzzyThreshold: 1, enforceSeenLines: false, maxColumns: 0,
-		blockAutoGenerated: false, planActive: false, planWritableRoots: [], urlSchemes: [], urlAliasSchemes: [],
+		blockAutoGenerated: false, planActive: false, planWritableRoots: [], urlSchemes: ["local"], urlAliasSchemes: ["local"],
+	}, undefined, async (_error, url) => {
+		try {
+			return { path: await resolveLocal(url), planWritable: true };
+		} catch (error) {
+			return { error: error instanceof Error ? error.message : String(error), planWritable: false };
+		}
 	});
 	const writes: EditWriteRequest[] = [];
 	try {
@@ -163,7 +230,7 @@ function registerKeys(section: string) {
 	return keys;
 }
 
-async function splitNativeEdit(cwd: string, home: string, mode: string, input: string, stamps: ReadonlyMap<string, string | null>) {
+async function splitNativeEdit(cwd: string, home: string, mode: string, input: string, stamps: ReadonlyMap<string, string | null>, resolveLocal: LocalTargetResolver) {
 	if (stamps.size < 2) return;
 	const header = mode === "hashline" ? /^[ \t]*(?:\[[^\r\n]+#[a-f\d]{4}\]|¶+[^\r\n]+#[a-f\d]{4})[ \t]*\r?$/gim
 		: mode === "apply_patch" ? /^\*\*\* (?:Add|Update|Delete) File: /gm
@@ -177,7 +244,9 @@ async function splitNativeEdit(cwd: string, home: string, mode: string, input: s
 	const prefix = input.slice(0, offsets[0]);
 	const suffix = input.slice(tail);
 	const sections = offsets.map((offset, i) => input.slice(offset, offsets[i + 1] ?? tail));
-	const sectionPaths = sections.map(section => inspectPaths(cwd, home, mode, JSON.stringify({ input: prefix + section + suffix })));
+	const sectionPaths = await Promise.all(sections.map(section =>
+		inspectPaths(cwd, home, mode, JSON.stringify({ input: prefix + section + suffix }), resolveLocal),
+	));
 	if (sectionPaths.some(paths => !paths.length || paths.some(path => !stamps.has(path)))) return;
 	const keys = await fileLinkKeys(stamps);
 	const groups = linkSections(sectionPaths.map((paths, i) => [
@@ -192,20 +261,21 @@ async function splitNativeEdit(cwd: string, home: string, mode: string, input: s
 	return { prefix, suffix, sections, groups, byPath };
 }
 
-export async function previewNativeEdit(cwd: string, input: Record<string, unknown>): Promise<NativeProposal> {
+export async function previewNativeEdit(cwd: string, input: Record<string, unknown>, options: LocalProtocolOptions): Promise<NativeProposal> {
 	const { mode, args } = editArgs(input);
 	const json = JSON.stringify(args);
 	const home = homedir();
-	const paths = inspectPaths(cwd, home, mode, json);
+	const local = trackLocalTargets("edit", cwd, options);
+	const paths = await inspectPaths(cwd, home, mode, json, local.resolve);
 	if (!paths.length) throw new Error("The edit names no files to review.");
 	const snapshots = await Promise.all(paths.map(snapshotFile));
 	const files = new Map(paths.map((path, i) => [path, snapshots[i]!]));
 	const stamps = new Map(paths.map((path, i) => [path, snapshots[i]!.stamp]));
-	const writes = await stageWrites(cwd, home, mode, json);
+	const writes = await stageWrites(cwd, home, mode, json, local.resolve);
 	if (!writes.length) throw new Error("No file changes to review.");
 	await assertUnchanged(paths, [...stamps.values()]);
 
-	const candidate = typeof args.input === "string" ? await splitNativeEdit(cwd, home, mode, args.input, stamps) : undefined;
+	const candidate = typeof args.input === "string" ? await splitNativeEdit(cwd, home, mode, args.input, stamps, local.resolve) : undefined;
 	const plan = candidate && writes.every(write => !write.moveTo || candidate.byPath.get(write.path) === candidate.byPath.get(write.moveTo))
 		? candidate : undefined;
 	const groupedPaths: string[][] = [];
@@ -226,20 +296,21 @@ export async function previewNativeEdit(cwd: string, input: Record<string, unkno
 		}
 	}
 	const groups = groupedPaths.map((members, i) => renderGroup(cwd, members, files, notes[i] ?? []));
-	if (!plan || groups.length < 2) return { groups, stamps };
+	const recheckTargets = local.recheckTargets;
+	if (!plan || groups.length < 2) return { groups, stamps, recheckTargets };
 
 	return {
-		groups, stamps,
+		groups, stamps, recheckTargets,
 		async restrict(selected, approvedPaths) {
 			const parts = plan.sections.filter((_, i) => selected.has(plan.groups[i]!));
 			const revised = { input: plan.prefix + parts.join("") + plan.suffix };
 			const effective = JSON.stringify(revised);
 			const allowed = new Set(approvedPaths);
-			const targets = inspectPaths(cwd, home, mode, effective);
+			const targets = await inspectPaths(cwd, home, mode, effective, local.resolve);
 			const mismatch = "The selected files cannot be separated without changing the reviewed edit. No files changed.";
 			if (targets.length !== allowed.size || targets.some(path => !allowed.has(path))) throw new Error(mismatch);
 			const expected = writes.filter(write => allowed.has(write.path));
-			const actual = await stageWrites(cwd, home, mode, effective);
+			const actual = await stageWrites(cwd, home, mode, effective, local.resolve);
 			if (actual.length !== expected.length || actual.some((write, i) => {
 				const before = expected[i]!;
 				return write.op !== before.op || write.path !== before.path || write.moveTo !== before.moveTo || write.content !== before.content;
