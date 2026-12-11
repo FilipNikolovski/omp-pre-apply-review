@@ -1,6 +1,6 @@
 import { relative } from "node:path";
 import type { ExtensionContext, KeybindingsManager } from "@oh-my-pi/pi-coding-agent";
-import { type KeyEvent, type PasteEvent, signal as uiSignal, UiNode } from "@oh-my-pi/pi-tui";
+import { computed, type KeyEvent, type PasteEvent, signal as uiSignal, UiNode } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import { nextBoundary, previousBoundary, wordEndAfter, wordStartBefore } from "@oh-my-pi/pi-tui/term/widgets/editor";
 import { padTo, truncate, truncateMiddle, truncateStart, visibleWidth, wrap, wrapChars } from "@oh-my-pi/pi-tui/text/width";
@@ -32,6 +32,12 @@ interface VisualRow {
 interface LineState {
 	text: string;
 	cursor: number;
+}
+
+interface ReasonInput {
+	paths: readonly string[];
+	index: number;
+	line: LineState;
 }
 
 function replaceRange(text: string, from: number, to: number, insert: string): LineState {
@@ -165,6 +171,8 @@ export function review(ctx: ExtensionContext, root: string, groups: readonly Rev
 	const location = terminalText(root);
 	const title = `Pre-apply review · ${pathCount} ${pathCount === 1 ? "path" : "paths"}`;
 	const counts = `+${added}  -${removed}`;
+	const titleWidth = visibleWidth(title);
+	const countsWidth = visibleWidth(counts);
 	const navigation = [
 		"↑↓/wheel Scroll",
 		...(hunks.length > 1 ? ["n/p Hunk"] : []),
@@ -176,8 +184,13 @@ export function review(ctx: ExtensionContext, root: string, groups: readonly Rev
 	return ctx.ui.custom<ReviewDecision | null>((ui, theme, keys, done) => {
 		const anchor = uiSignal({ line: 0, part: 0 });
 		const included = uiSignal<ReadonlySet<number>>(new Set(groups.keys()));
+		const selectedPathCount = computed(() => {
+			let count = 0;
+			for (const group of included()) count += groups[group]!.paths.length;
+			return count;
+		});
 		const reasons = new Map<string, string>();
-		const editing = uiSignal<{ paths: readonly string[]; index: number; line: LineState } | null>(null);
+		const editing = uiSignal<ReasonInput | null>(null);
 		let widthUsed = 0;
 		let rows: VisualRow[] = [];
 		let starts: number[] = [];
@@ -216,6 +229,85 @@ export function review(ctx: ExtensionContext, root: string, groups: readonly Rev
 			if (target !== undefined) goTo(starts[target]!);
 		}
 
+		function positionRow(line: number, width: number, compact: boolean, selection: ReadonlySet<number>): string {
+			const group = lines[line]!.group;
+			const current = files.findLastIndex(start => start <= line && lines[start]!.group === group);
+			const file = current >= 0 ? current : files.findIndex(start => lines[start]!.group === group);
+			const fileStart = files[file];
+			const hunk = hunks.findLastIndex(start => start <= line);
+			const section = hunk >= 0 && hunks[hunk]! >= (fileStart ?? 0) ? `Hunk ${hunk + 1}/${hunks.length}`
+				: hunks.length ? `${hunks.length} ${hunks.length === 1 ? "hunk" : "hunks"}` : "Metadata";
+			const checked = selection.has(group) ? "[x]" : "[ ]";
+			const linked = groups[group]!.paths.length;
+			const grouping = linked > 1 ? ` · ${linked} linked paths` : "";
+			const position = fileStart === undefined ? section : `File ${file + 1}/${files.length} · ${section}`;
+			const prefix = compact ? `${checked} ` : `${checked} ${position}${grouping}  `;
+			const fileName = fileStart === undefined ? location : lines[fileStart]!.text;
+			return theme.fg("muted", truncate(prefix, width)) + theme.fg("text", truncateMiddle(fileName, width - visibleWidth(prefix)));
+		}
+
+		function actionRows(width: number, group: number, input: ReasonInput | null, isConfirming: boolean): string[] {
+			const selectedPaths = selectedPathCount();
+			const count = `${selectedPaths}/${pathCount}`;
+			if (input) {
+				const { text, cursor } = input.line;
+				const name = terminalText(relative(root, input.paths[input.index]!));
+				const left = truncateStart(terminalText(text.slice(0, cursor)), width - 3);
+				const right = truncate(terminalText(text.slice(cursor)), width - 3 - visibleWidth(left));
+				return [
+					truncateMiddle(`Rejection reason (optional): ${name}`, width),
+					`> ${left}${theme.inverse(" ")}${right}`,
+					...wrap(`${count} selected · Enter Save reason · Esc Deny all`, width),
+				];
+			}
+			if (isConfirming) return wrap(`Enter Apply ${count} · Esc Deny all`, width);
+			const choices = selectedPaths === pathCount ? `a Approve ${count}…`
+				: selectedPaths ? `a Apply ${count} + send feedback` : `a Send feedback only (${count})`;
+			const reasonHint = included().has(group) ? "" : ` · r Edit reason${groups[group]!.paths.length > 1 ? "s" : ""}`;
+			return wrap(`Space Toggle file${reasonHint} · ${choices} · Esc Deny all`, width);
+		}
+
+		function appendBody(out: string[], start: number, width: number, selection: ReadonlySet<number>): void {
+			for (let i = start; i < start + page; i++) {
+				const row = rows[i];
+				const entry = row && lines[row.line]!;
+				if (entry?.kind === "file") {
+					const checked = selection.has(entry.group);
+					const mark = i === starts[row.line] ? (checked ? "[x] " : "[ ] ") : "    ";
+					out.push(theme.style(checked ? lineStyles.file : "muted selectedBg", padTo(mark + row.text, width)));
+				} else {
+					out.push(row?.text ?? "");
+				}
+			}
+		}
+
+		function handleReasonKey(input: ReasonInput, key: KeyEvent): void {
+			if (key.id === "enter") {
+				if (key.kind !== "press") return;
+				reasons.set(input.paths[input.index]!, input.line.text);
+				if (input.index + 1 < input.paths.length) editReason(input.paths, input.index + 1);
+				else editing.set(null);
+			} else {
+				const line = editReasonLine(input.line, key, keys);
+				if (line) editing.set({ ...input, line });
+			}
+		}
+
+		function toggleGroup(group: number): void {
+			const next = new Set(included());
+			const excluded = next.delete(group);
+			if (!excluded) next.add(group);
+			confirming.set(false);
+			included.set(next);
+			if (excluded) editReason(groups[group]!.paths);
+		}
+
+		function finishSelection(): void {
+			const selected = included();
+			if (selected.size === groups.length) confirming.set(true);
+			else done({ selected, reasons });
+		}
+
 		return new UiNode("canvas", {
 			paint(width: number) {
 				const height = ui.size().rows;
@@ -230,76 +322,34 @@ export function review(ctx: ExtensionContext, root: string, groups: readonly Rev
 
 				const compact = height < 8;
 				const divider = height >= 12 ? theme.fg("border", theme.symbols.box.horizontal.repeat(width)) : "";
-				const rootWidth = width - visibleWidth(title) - visibleWidth(counts) - 5;
+				const rootWidth = width - titleWidth - countsWidth - 5;
 				const top = theme.style("accent strong", truncate(title, width));
 				const name = rootWidth > 7 ? top + theme.fg("muted", ` · ${truncateMiddle(location, rootWidth)}`) : top;
-				const header = [visibleWidth(name) + visibleWidth(counts) + 2 <= width
-					? padTo(name, width - visibleWidth(counts)) + theme.style("ins", `+${added}`) + "  " + theme.style("del", `-${removed}`)
+				const out = [visibleWidth(name) + countsWidth + 2 <= width
+					? padTo(name, width - countsWidth) + theme.style("ins", `+${added}`) + "  " + theme.style("del", `-${removed}`)
 					: name];
 				const selection = included();
 				const { line } = anchor();
-				const group = lines[line]!.group;
-				const current = files.findLastIndex(start => start <= line && lines[start]!.group === group);
-				const file = current >= 0 ? current : files.findIndex(start => lines[start]!.group === group);
-				const fileStart = files[file];
-				const hunk = hunks.findLastIndex(start => start <= line);
-				const section = hunk >= 0 && hunks[hunk]! >= (fileStart ?? 0) ? `Hunk ${hunk + 1}/${hunks.length}`
-					: hunks.length ? `${hunks.length} ${hunks.length === 1 ? "hunk" : "hunks"}` : "Metadata";
-				const checked = selection.has(group) ? "[x]" : "[ ]";
-				const linked = groups[group]!.paths.length;
-				const grouping = linked > 1 ? ` · ${linked} linked paths` : "";
-				const position = fileStart === undefined ? section : `File ${file + 1}/${files.length} · ${section}`;
-				const prefix = compact ? `${checked} ` : `${checked} ${position}${grouping}  `;
-				const fileName = fileStart === undefined ? location : lines[fileStart]!.text;
-				header.push(theme.fg("muted", truncate(prefix, width)) + theme.fg("text", truncateMiddle(fileName, width - visibleWidth(prefix))));
-				if (divider) header.push(divider);
+				out.push(positionRow(line, width, compact, selection));
+				if (divider) out.push(divider);
 
 				const isConfirming = confirming();
-				let selectedPaths = 0;
-				for (const i of selection) selectedPaths += groups[i]!.paths.length;
-				const count = `${selectedPaths}/${pathCount}`;
 				const input = editing();
-				let actions: string[];
-				if (input) {
-					const { text, cursor } = input.line;
-					const name = terminalText(relative(root, input.paths[input.index]!));
-					const left = truncateStart(terminalText(text.slice(0, cursor)), width - 3);
-					const right = truncate(terminalText(text.slice(cursor)), width - 3 - visibleWidth(left));
-					actions = [
-						truncateMiddle(`Rejection reason (optional): ${name}`, width),
-						`> ${left}${theme.inverse(" ")}${right}`,
-						...wrap(`${count} selected · Enter Save reason · Esc Deny all`, width),
-					];
-				} else {
-					const choices = selectedPaths === pathCount ? `a Approve ${count}…`
-						: selectedPaths ? `a Apply ${count} + send feedback` : `a Send feedback only (${count})`;
-					const editReason = selection.has(group) ? "" : ` · r Edit reason${linked > 1 ? "s" : ""}`;
-					actions = wrap(isConfirming ? `Enter Apply ${count} · Esc Deny all` : `Space Toggle file${editReason} · ${choices} · Esc Deny all`, width);
-				}
-				const available = height - header.length - actions.length - (compact ? 0 : 1) - (divider ? 1 : 0);
+				const actions = actionRows(width, lines[line]!.group, input, isConfirming);
+				const available = height - out.length - actions.length - (compact ? 0 : 1) - (divider ? 1 : 0);
 				const hintRows = Math.max(0, Math.min(available - 1, height >= 16 ? 3 : height >= 10 ? 2 : 1));
 				const hints = input || compact || !hintRows ? [] : wrap(navigation, width).slice(0, hintRows);
 				page = Math.max(0, available - hints.length);
 				if (!page && input) return actions.slice(0, height);
 				if (!page) return [theme.fg("warning", truncate("Resize to review", width)), theme.fg("muted", "Esc to deny")];
 				const start = currentRow();
-				for (let i = start; i < start + page; i++) {
-					const row = rows[i];
-					const entry = row && lines[row.line]!;
-					if (entry?.kind === "file") {
-						const checked = selection.has(entry.group);
-						const mark = i === starts[row.line] ? (checked ? "[x] " : "[ ] ") : "    ";
-						header.push(theme.style(checked ? lineStyles.file : "muted selectedBg", padTo(mark + row.text, width)));
-					} else {
-						header.push(row?.text ?? "");
-					}
-				}
+				appendBody(out, start, width, selection);
 
-				if (divider) header.push(divider);
-				if (!compact) header.push(theme.fg("muted", truncate(`Rows ${start + 1}–${Math.min(start + page, rows.length)} / ${rows.length}`, width)));
-				for (const hint of hints) header.push(theme.fg("muted", hint));
-				for (const action of actions) header.push(theme.style(isConfirming ? "warning strong" : "text strong", action));
-				return header;
+				if (divider) out.push(divider);
+				if (!compact) out.push(theme.fg("muted", truncate(`Rows ${start + 1}–${Math.min(start + page, rows.length)} / ${rows.length}`, width)));
+				for (const hint of hints) out.push(theme.fg("muted", hint));
+				for (const action of actions) out.push(theme.style(isConfirming ? "warning strong" : "text strong", action));
+				return out;
 			},
 			onKey(key: KeyEvent) {
 				if (key.kind === "release" || key.afterPaste) return true;
@@ -309,16 +359,7 @@ export function review(ctx: ExtensionContext, root: string, groups: readonly Rev
 					return true;
 				}
 				if (input) {
-					if (key.id === "enter") {
-						if (key.kind === "press") {
-							reasons.set(input.paths[input.index]!, input.line.text);
-							if (input.index + 1 < input.paths.length) editReason(input.paths, input.index + 1);
-							else editing.set(null);
-						}
-					} else {
-						const line = editReasonLine(input.line, key, keys);
-						if (line) editing.set({ ...input, line });
-					}
+					handleReasonKey(input, key);
 					return true;
 				}
 				if (page === 0) return true;
@@ -327,21 +368,10 @@ export function review(ctx: ExtensionContext, root: string, groups: readonly Rev
 						if (key.kind === "press" && confirming()) done({ selected: included(), reasons });
 						break;
 					case "a":
-						if (key.kind === "press") {
-							if (included().size === groups.length) confirming.set(true);
-							else done({ selected: included(), reasons });
-						}
+						if (key.kind === "press") finishSelection();
 						break;
 					case "space":
-						if (key.kind === "press") {
-							const group = lines[anchor().line]!.group;
-							const next = new Set(included());
-							const excluded = next.delete(group);
-							if (!excluded) next.add(group);
-							confirming.set(false);
-							included.set(next);
-							if (excluded) editReason(groups[group]!.paths);
-						}
+						if (key.kind === "press") toggleGroup(lines[anchor().line]!.group);
 						break;
 					case "r": {
 						const group = lines[anchor().line]!.group;

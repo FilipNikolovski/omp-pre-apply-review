@@ -3,20 +3,11 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { review, terminalText } from "./diff-view";
-import { assertUnchanged, fileStamp, previewNativeEdit, previewNativeWrite } from "./native-edit";
-import { fileLinkKeys, linkSections, type ReviewGroup } from "./review-plan";
+import { previewNativeEdit, previewNativeWrite } from "./native-edit";
+import { assertUnchanged, fileStamp, linkSections, readByPath, type ReviewGroup, type ReviewPlan, selectSections } from "./review-plan";
 
-const nativeWrites: Record<string, true> = {
-	apply_patch: true,
-	edit: true,
-	write: true,
-};
-const blockedWrites: Record<string, true> = {
-	ast_edit: true,
-	delete: true,
-	move: true,
-	resolve: true,
-};
+const nativeWrites = new Set<string>(["apply_patch", "edit", "write"]);
+const blockedWrites = new Set<string>(["ast_edit", "delete", "move", "resolve"]);
 
 const applyArgs = ["apply", "--no-ignore-whitespace", "--whitespace=nowarn"];
 
@@ -71,10 +62,8 @@ async function planGitPatch(root: string, patch: string, signal?: AbortSignal) {
 	const sections = offsets.map((start, i) => patch.slice(start, offsets[i + 1]));
 	const targets = await patchTargets(root, input, signal);
 	if (sections.length !== targets.length) throw new Error("Expected one Git diff header per file section.");
-	const paths = [...new Set(targets.flat())];
-	const stamps = new Map(await Promise.all(paths.map(async path => [path, await fileStamp(path)] as const)));
-	const keys = await fileLinkKeys(stamps);
-	const groupIds = linkSections(targets.map(paths => paths.map(path => keys.get(path)!)));
+	const stamps = await readByPath(new Set(targets.flat()), fileStamp);
+	const groupIds = await linkSections(stamps, targets);
 	const grouped: { paths: Set<string>; sections: string[] }[] = [];
 	for (const [i, section] of sections.entries()) {
 		const group = grouped[groupIds[i]!] ??= { paths: new Set(), sections: [] };
@@ -90,43 +79,48 @@ export default function preApplyReview(pi: ExtensionAPI) {
 	const formatOnWrite = lookup("lsp.formatOnWrite");
 	const autoRepair = lookup("edit.autoRepair.enabled");
 
+	async function withReview<T>(run: () => Promise<T>): Promise<T> {
+		if (pending) throw new Error("A patch review is already pending. Submit one batch at a time.");
+		pending = true;
+		try {
+			return await run();
+		} finally {
+			pending = false;
+		}
+	}
+
 	async function reviewTargets(
 		ctx: ExtensionContext, root: string,
-		{ groups, stamps: before }: { groups: readonly ReviewGroup[]; stamps: ReadonlyMap<string, string | null> },
+		{ groups, stamps: before }: ReviewPlan,
 		signal?: AbortSignal,
 	) {
 		const decision = await review(ctx, root, groups, signal);
 		if (!decision) return null;
 		const { selected, reasons } = decision;
-		const paths: string[] = [];
-		const stamps: (string | null)[] = [];
+		if (selected.size === groups.length) return { selected, stamps: before };
+		const stamps = new Map<string, string | null>();
 		const rejected: string[] = [];
 		for (const [i, group] of groups.entries()) {
 			for (const path of group.paths) {
 				if (selected.has(i)) {
-					paths.push(path);
-					stamps.push(before.get(path)!);
+					stamps.set(path, before.get(path)!);
 				} else {
 					const reason = reasons.get(path)!.trim().replace(/[\r\n\u2028\u2029]+/gu, " ");
 					rejected.push(`- ${terminalText(relative(root, path))} - Change rejected: ${terminalText(reason) || "No reason provided"}`);
 				}
 			}
 		}
-		if (rejected.length) {
-			// Deliver the review before applying anything, without interrupting the approved tool call.
-			await pi.sendUserMessage(rejected.join("\n"), { deliverAs: "aside" });
-		}
-		return { selected, paths, stamps };
+		// Deliver the review before applying anything, without interrupting the approved tool call.
+		await pi.sendUserMessage(rejected.join("\n"), { deliverAs: "aside" });
+		return { selected, stamps };
 	}
 
 	pi.on("tool_call", async (event, ctx) => {
-		if (Object.hasOwn(nativeWrites, event.toolName)) {
+		if (nativeWrites.has(event.toolName)) {
 			if (ctx.mode !== "tui" || !ctx.hasUI) {
 				return { block: true, reason: "Pre-apply edit review requires an interactive OMP terminal." };
 			}
-			if (pending) return { block: true, reason: "A patch review is already pending. Submit one batch at a time." };
-			pending = true;
-			try {
+			return withReview(async () => {
 				const isWrite = event.toolName === "write";
 				if (formatOnWrite?.get(pi.pi.settings) === true || (!isWrite && autoRepair?.get(pi.pi.settings) === true)) {
 					throw new Error("Automatic formatting or edit repair can change the approved diff. Disable it or submit the exact final diff with review_patch.");
@@ -137,35 +131,30 @@ export default function preApplyReview(pi: ExtensionAPI) {
 				if (!approved) {
 					return { block: true, reason: "Edit denied. No files changed. Do not apply this proposal another way." };
 				}
-				const { selected, paths, stamps } = approved;
-				if (!selected.size) return { block: true, reason: "No files approved. No files changed. Do not retry the rejected changes." };
+				const { selected, stamps } = approved;
+				if (!stamps.size) return { block: true, reason: "No files approved. No files changed. Do not retry the rejected changes." };
 				let input: Record<string, unknown> | undefined;
 				if (selected.size !== proposal.groups.length) {
 					if (!proposal.restrict) throw new Error("This edit cannot be separated into independent changes. No files changed.");
-					await assertUnchanged(paths, stamps);
-					input = await proposal.restrict(selected, paths);
+					await assertUnchanged(stamps);
+					input = await proposal.restrict(selected, stamps);
 				}
 				if (proposal.recheckTargets) await proposal.recheckTargets();
-				await assertUnchanged(paths, stamps);
+				await assertUnchanged(stamps);
 				if (input) {
 					return {
 						input,
 						additionalContext: "The user excluded files from this edit. Do not retry excluded changes without explicit user direction.",
 					};
 				}
-			} catch (error) {
-				return { block: true, reason: error instanceof Error ? error.message : String(error) };
-			} finally {
-				pending = false;
-			}
-			return;
+			}).catch((error: unknown) => ({ block: true, reason: error instanceof Error ? error.message : String(error) }));
 		}
 		const { action, apply } = event.input;
 		const lspWrite = event.toolName === "lsp" && (
 			((action === "rename" || action === "rename_file") && apply !== false) ||
 			(action === "code_actions" && apply === true) || action === "request"
 		);
-		if (Object.hasOwn(blockedWrites, event.toolName) || lspWrite) {
+		if (blockedWrites.has(event.toolName) || lspWrite) {
 			return { block: true, reason: "Pre-apply review is enabled. Use review_patch to submit a reviewable diff." };
 		}
 	});
@@ -184,13 +173,11 @@ export default function preApplyReview(pi: ExtensionAPI) {
 			if (ctx.mode !== "tui" || !ctx.hasUI) throw new Error("Patch review requires an interactive OMP terminal. No files changed.");
 			const plan = ctx.sessionModes?.getState().plan.status;
 			if (plan === "active" || plan === "paused") throw new Error("Exit plan mode before proposing worktree changes.");
-			if (pending) throw new Error("A patch review is already pending. Submit one batch at a time.");
-			if (!patch.startsWith("diff --git ") || patch.includes("\0")) throw new Error("Expected a Git-style unified text diff.");
-			for (const [, mode] of patch.matchAll(/^(?:(?:old mode|new mode|new file mode|deleted file mode) |index \S+ )([0-7]+)/gm)) {
-				if (!/^100[0-7]{3}$/.test(mode)) throw new Error("Only regular-file changes can be reviewed.");
-			}
-			pending = true;
-			try {
+			return withReview(async () => {
+				if (!patch.startsWith("diff --git ") || patch.includes("\0")) throw new Error("Expected a Git-style unified text diff.");
+				for (const [, mode] of patch.matchAll(/^(?:(?:old mode|new mode|new file mode|deleted file mode) |index \S+ )([0-7]+)/gm)) {
+					if (!/^100[0-7]{3}$/.test(mode)) throw new Error("Only regular-file changes can be reviewed.");
+				}
 				const cwd = await realpath(ctx.cwd);
 				const root = await realpath((await git(cwd, ["rev-parse", "--show-toplevel"], signal)).replace(/\r?\n$/, ""));
 				const fromRoot = relative(root, cwd);
@@ -201,30 +188,27 @@ export default function preApplyReview(pi: ExtensionAPI) {
 				const plan = await planGitPatch(root, proposed, signal);
 				const approved = await reviewTargets(ctx, root, plan, signal);
 				if (!approved) throw new Error("Patch denied. No files changed. Do not apply this proposal another way.");
-				const { selected, paths, stamps } = approved;
-				if (!selected.size) return { content: [{ type: "text", text: "No files approved. No files changed. Do not retry the rejected changes." }] };
+				const { selected, stamps } = approved;
+				if (!stamps.size) return { content: [{ type: "text", text: "No files approved. No files changed. Do not retry the rejected changes." }] };
 				let input = plan.input;
 				if (selected.size !== plan.groups.length) {
-					const parts = plan.sections.filter((_, i) => selected.has(plan.groupIds[i]!));
-					input = new Blob(parts);
-					const targets = new Set((await patchTargets(root, input, signal)).flat());
-					if (targets.size !== paths.length || paths.some(path => !targets.has(path))) {
+					input = new Blob(selectSections(plan.sections, plan.groupIds, selected));
+					const targets = (await patchTargets(root, input, signal)).flat();
+					if (new Set(targets).size !== stamps.size || targets.some(path => !stamps.has(path))) {
 						throw new Error("The selected patch did not match the approved files. No files changed.");
 					}
 				}
-				await assertUnchanged(paths, stamps);
+				await assertUnchanged(stamps);
 				// Git's check can consult worktree filters. Run it only on approved
 				// sections, never while preparing or showing the review.
 				await git(root, [...applyArgs, "--check", "-"], signal, input);
-				await assertUnchanged(paths, stamps);
+				await assertUnchanged(stamps);
 				signal?.throwIfAborted();
 				// Once Git starts writing an approved patch, let it finish.
 				await git(root, [...applyArgs, "-"], undefined, input);
-				const summary = `Approved patch applied to the working tree (${paths.length} paths). Nothing staged.`;
+				const summary = `Approved patch applied to the working tree (${stamps.size} paths). Nothing staged.`;
 				return { content: [{ type: "text", text: summary }] };
-			} finally {
-				pending = false;
-			}
+			});
 		},
 	});
 }

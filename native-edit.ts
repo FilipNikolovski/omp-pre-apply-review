@@ -1,29 +1,11 @@
-import { lstat, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { isAbsolute, relative, resolve } from "node:path";
 import { type ExtensionContext, unwrapHashlineHeaderPath } from "@oh-my-pi/pi-coding-agent";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resolveToCwd } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { editInspect, EditSession, EditStore, type EditWriteRequest, hashlineStripPrefixes, structuredPatchHunks } from "@oh-my-pi/pi-natives";
-import { fileLinkKeys, linkSections, type ReviewGroup } from "./review-plan";
-
-export async function fileStamp(path: string) {
-	try {
-		const st = await lstat(path, { bigint: true });
-		if (!st.isFile()) throw new Error(`Not a regular file: ${path}`);
-		return `${st.dev}:${st.ino}:${st.mode}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-		throw error;
-	}
-}
-
-export async function assertUnchanged(paths: readonly string[], before: readonly (string | null)[]) {
-	const after = await Promise.all(paths.map(fileStamp));
-	if (before.some((stamp, i) => stamp !== after[i])) {
-		throw new Error("A target file changed during review. No edit was applied; re-read it and propose a fresh edit.");
-	}
-}
+import { assertUnchanged, fileStamp, type FileStamps, linkSections, readByPath, type ReviewGroup, type ReviewPlan, selectSections } from "./review-plan";
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -40,15 +22,20 @@ async function snapshotFile(path: string): Promise<FileSnapshot> {
 	return { stamp, oldText: text, newText: text };
 }
 
-interface NativeProposal {
-	groups: ReviewGroup[];
-	stamps: Map<string, string | null>;
-	restrict?: (selected: ReadonlySet<number>, approvedPaths: readonly string[]) => Promise<Record<string, unknown>>;
+interface NativeProposal extends ReviewPlan {
+	restrict?: (selected: ReadonlySet<number>, approved: FileStamps) => Promise<Record<string, unknown>>;
 	recheckTargets?: () => Promise<void>;
 }
 
 type LocalProtocolOptions = ExtensionContext["localProtocolOptions"];
 type LocalTargetResolver = (raw: string) => Promise<string>;
+
+interface EditPreviewContext {
+	readonly cwd: string;
+	readonly home: string;
+	readonly mode: string;
+	readonly resolveLocal: LocalTargetResolver;
+}
 
 function isLocalTarget(raw: string) {
 	return /^local:\//i.test(raw);
@@ -145,9 +132,10 @@ export async function previewNativeWrite(cwd: string, input: Record<string, unkn
 	file.newText = next;
 	const notes = next.startsWith("#!") && !next.startsWith("#![")
 		? ["The shebang also requests executable permission bits."] : [];
-	await assertUnchanged([path], [file.stamp]);
+	const stamps = new Map([[path, file.stamp]]);
+	await assertUnchanged(stamps);
 	const group = renderGroup(cwd, [path], new Map([[path, file]]), notes);
-	return { groups: [group], stamps: new Map([[path, file.stamp]]), recheckTargets: local?.recheckTargets };
+	return { groups: [group], stamps, recheckTargets: local?.recheckTargets };
 }
 
 function editArgs(input: Record<string, unknown>) {
@@ -163,17 +151,17 @@ function editArgs(input: Record<string, unknown>) {
 	throw new Error("Cannot review this edit format. Use a standard file edit or submit a text diff with review_patch.");
 }
 
-async function inspectPaths(cwd: string, home: string, mode: string, json: string, resolveLocal: LocalTargetResolver) {
-	const inspected = editInspect(mode, json);
+async function inspectPaths(ctx: EditPreviewContext, json: string) {
+	const inspected = editInspect(ctx.mode, json);
 	const targets = new Set<string>();
 	async function add(path: string) {
 		if (isLocalTarget(path)) {
-			targets.add(await resolveLocal(path));
+			targets.add(await ctx.resolveLocal(path));
 		} else {
 			if (/^[a-z][a-z\d+.-]*:\//i.test(path) && !/^[a-z]:[\\/]/i.test(path)) {
 				throw new Error("Pre-apply review supports only local:// URL targets.");
 			}
-			targets.add(resolve(cwd, path.startsWith("~/") ? resolve(home, path.slice(2)) : path));
+			targets.add(resolve(ctx.cwd, path.startsWith("~/") ? resolve(ctx.home, path.slice(2)) : path));
 		}
 	}
 	for (const path of inspected.paths) await add(path);
@@ -183,16 +171,16 @@ async function inspectPaths(cwd: string, home: string, mode: string, json: strin
 
 // Capture the native writer requests, not just a diff of final text: a move or
 // delete/recreate can have effects that two equal text snapshots do not show.
-async function stageWrites(cwd: string, home: string, mode: string, json: string, resolveLocal: LocalTargetResolver) {
+async function stageWrites(ctx: EditPreviewContext, json: string) {
 	// The engine stages the complete batch before invoking its host writer. The
 	// substitute writer only records intended bytes, and its store is disposable.
 	const session = new EditSession(new EditStore(), {
-		cwd, mode, homeDir: home, rawInput: false,
+		cwd: ctx.cwd, mode: ctx.mode, homeDir: ctx.home, rawInput: false,
 		allowFuzzy: false, fuzzyThreshold: 1, enforceSeenLines: false, maxColumns: 0,
 		blockAutoGenerated: false, planActive: false, planWritableRoots: [], urlSchemes: ["local"], urlAliasSchemes: ["local"],
 	}, undefined, async (_error, url) => {
 		try {
-			return { path: await resolveLocal(url), planWritable: true };
+			return { path: await ctx.resolveLocal(url), planWritable: true };
 		} catch (error) {
 			return { error: error instanceof Error ? error.message : String(error), planWritable: false };
 		}
@@ -230,8 +218,9 @@ function registerKeys(section: string) {
 	return keys;
 }
 
-async function splitNativeEdit(cwd: string, home: string, mode: string, input: string, stamps: ReadonlyMap<string, string | null>, resolveLocal: LocalTargetResolver) {
+async function splitNativeEdit(ctx: EditPreviewContext, input: string, stamps: FileStamps) {
 	if (stamps.size < 2) return;
+	const { mode } = ctx;
 	const header = mode === "hashline" ? /^[ \t]*(?:\[[^\r\n]+#[a-f\d]{4}\]|¶+[^\r\n]+#[a-f\d]{4})[ \t]*\r?$/gim
 		: mode === "apply_patch" ? /^\*\*\* (?:Add|Update|Delete) File: /gm
 		: mode === "sloppy" ? /^[ \t]*\*\*\*[ \t]+(?:Edit|Update)[ \t]+File:/gim : undefined;
@@ -245,41 +234,23 @@ async function splitNativeEdit(cwd: string, home: string, mode: string, input: s
 	const suffix = input.slice(tail);
 	const sections = offsets.map((offset, i) => input.slice(offset, offsets[i + 1] ?? tail));
 	const sectionPaths = await Promise.all(sections.map(section =>
-		inspectPaths(cwd, home, mode, JSON.stringify({ input: prefix + section + suffix }), resolveLocal),
+		inspectPaths(ctx, JSON.stringify({ input: prefix + section + suffix })),
 	));
 	if (sectionPaths.some(paths => !paths.length || paths.some(path => !stamps.has(path)))) return;
-	const keys = await fileLinkKeys(stamps);
-	const groups = linkSections(sectionPaths.map((paths, i) => [
-		...paths.map(path => keys.get(path)!),
-		...(mode === "hashline" ? registerKeys(sections[i]!) : []),
-	]));
+	const groupIds = await linkSections(stamps, sectionPaths, mode === "hashline" ? i => registerKeys(sections[i]!) : undefined);
 	const byPath = new Map<string, number>();
 	for (const [i, paths] of sectionPaths.entries()) {
-		for (const path of paths) byPath.set(path, groups[i]!);
+		for (const path of paths) byPath.set(path, groupIds[i]!);
 	}
 	if (byPath.size !== stamps.size) return;
-	return { prefix, suffix, sections, groups, byPath };
+	return { prefix, suffix, sections, groupIds, byPath };
 }
 
-export async function previewNativeEdit(cwd: string, input: Record<string, unknown>, options: LocalProtocolOptions): Promise<NativeProposal> {
-	const { mode, args } = editArgs(input);
-	const json = JSON.stringify(args);
-	const home = homedir();
-	const local = trackLocalTargets("edit", cwd, options);
-	const paths = await inspectPaths(cwd, home, mode, json, local.resolve);
-	if (!paths.length) throw new Error("The edit names no files to review.");
-	const snapshots = await Promise.all(paths.map(snapshotFile));
-	const files = new Map(paths.map((path, i) => [path, snapshots[i]!]));
-	const stamps = new Map(paths.map((path, i) => [path, snapshots[i]!.stamp]));
-	const writes = await stageWrites(cwd, home, mode, json, local.resolve);
-	if (!writes.length) throw new Error("No file changes to review.");
-	await assertUnchanged(paths, [...stamps.values()]);
-
-	const candidate = typeof args.input === "string" ? await splitNativeEdit(cwd, home, mode, args.input, stamps, local.resolve) : undefined;
-	const plan = candidate && writes.every(write => !write.moveTo || candidate.byPath.get(write.path) === candidate.byPath.get(write.moveTo))
-		? candidate : undefined;
+function renderEditGroups(
+	cwd: string, files: Map<string, FileSnapshot>, writes: readonly EditWriteRequest[], byPath?: ReadonlyMap<string, number>,
+): ReviewGroup[] {
 	const groupedPaths: string[][] = [];
-	for (const path of paths) (groupedPaths[plan?.byPath.get(path) ?? 0] ??= []).push(path);
+	for (const path of files.keys()) (groupedPaths[byPath?.get(path) ?? 0] ??= []).push(path);
 	const notes: string[][] = [];
 	for (const write of writes) {
 		const source = files.get(write.path);
@@ -289,28 +260,47 @@ export async function previewNativeEdit(cwd: string, input: Record<string, unkno
 			if (!destination) throw new Error(`The edit resolved to an unexpected move destination: ${write.moveTo}`);
 			destination.newText = write.content!;
 			source.newText = null;
-			const group = plan?.byPath.get(write.path) ?? 0;
+			const group = byPath?.get(write.path) ?? 0;
 			(notes[group] ??= []).push(`Move ${JSON.stringify(relative(cwd, write.path))} to ${JSON.stringify(relative(cwd, write.moveTo))}`);
 		} else {
 			source.newText = write.content ?? null;
 		}
 	}
-	const groups = groupedPaths.map((members, i) => renderGroup(cwd, members, files, notes[i] ?? []));
+	return groupedPaths.map((members, i) => renderGroup(cwd, members, files, notes[i] ?? []));
+}
+
+export async function previewNativeEdit(cwd: string, input: Record<string, unknown>, options: LocalProtocolOptions): Promise<NativeProposal> {
+	const { mode, args } = editArgs(input);
+	const json = JSON.stringify(args);
+	const local = trackLocalTargets("edit", cwd, options);
+	const ctx: EditPreviewContext = { cwd, home: homedir(), mode, resolveLocal: local.resolve };
+	const paths = await inspectPaths(ctx, json);
+	if (!paths.length) throw new Error("The edit names no files to review.");
+	const files = await readByPath(paths, snapshotFile);
+	const stamps = new Map<string, string | null>();
+	for (const [path, file] of files) stamps.set(path, file.stamp);
+	const writes = await stageWrites(ctx, json);
+	if (!writes.length) throw new Error("No file changes to review.");
+	await assertUnchanged(stamps);
+
+	const candidate = typeof args.input === "string" ? await splitNativeEdit(ctx, args.input, stamps) : undefined;
+	const plan = candidate && writes.every(write => !write.moveTo || candidate.byPath.get(write.path) === candidate.byPath.get(write.moveTo))
+		? candidate : undefined;
+	const groups = renderEditGroups(cwd, files, writes, plan?.byPath);
 	const recheckTargets = local.recheckTargets;
 	if (!plan || groups.length < 2) return { groups, stamps, recheckTargets };
 
 	return {
 		groups, stamps, recheckTargets,
-		async restrict(selected, approvedPaths) {
-			const parts = plan.sections.filter((_, i) => selected.has(plan.groups[i]!));
+		async restrict(selected, approved) {
+			const parts = selectSections(plan.sections, plan.groupIds, selected);
 			const revised = { input: plan.prefix + parts.join("") + plan.suffix };
 			const effective = JSON.stringify(revised);
-			const allowed = new Set(approvedPaths);
-			const targets = await inspectPaths(cwd, home, mode, effective, local.resolve);
+			const targets = await inspectPaths(ctx, effective);
 			const mismatch = "The selected files cannot be separated without changing the reviewed edit. No files changed.";
-			if (targets.length !== allowed.size || targets.some(path => !allowed.has(path))) throw new Error(mismatch);
-			const expected = writes.filter(write => allowed.has(write.path));
-			const actual = await stageWrites(cwd, home, mode, effective, local.resolve);
+			if (targets.length !== approved.size || targets.some(path => !approved.has(path))) throw new Error(mismatch);
+			const expected = writes.filter(write => approved.has(write.path));
+			const actual = await stageWrites(ctx, effective);
 			if (actual.length !== expected.length || actual.some((write, i) => {
 				const before = expected[i]!;
 				return write.op !== before.op || write.path !== before.path || write.moveTo !== before.moveTo || write.content !== before.content;
