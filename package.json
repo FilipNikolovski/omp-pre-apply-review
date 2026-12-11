@@ -4,6 +4,11 @@
   "license": "MIT",
   "description": "Review worktree diffs before applying them in OMP.",
   "omp": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "devDependencies": {
+    "prettier": "3.10.2"
   }
 }

@@ -8,7 +8,7 @@ An Oh-My-Pi plugin that previews the agent changes before they're applied. It al
 omp plugin install github:FilipNikolovski/omp-pre-apply-review
 ```
 
-For a local checkout, run `omp plugin link .` from the repo root. Make sure to restart omp after installing the plugin. 
+For a local checkout, run `omp plugin link .` from the repo root. Make sure to restart omp after installing the plugin.
 
 ## Review controls
 
